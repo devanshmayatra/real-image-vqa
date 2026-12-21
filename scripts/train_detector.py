@@ -10,6 +10,28 @@ from scripts.voc_detection import (
     build_detection_records,
     collate_detection,
 )
+from torch.utils.data import WeightedRandomSampler
+from torchvision.ops import box_iou
+
+
+@torch.inference_mode()
+def top_bicycle_recall(model, loader, device):
+    model.eval()
+    hits = total = 0
+
+    for images, targets in loader:
+        outputs = model([image.to(device) for image in images])
+        for output, target in zip(outputs, targets):
+            reference = target["boxes"][target["labels"] == 2].to(device)
+            total += 1
+
+            candidate = (output["labels"] == 2) & (output["scores"] >= 0.05)
+            boxes = output["boxes"][candidate]
+            if len(boxes):
+                best = output["scores"][candidate].argmax()
+                hits += int(box_iou(boxes[best].unsqueeze(0), reference).item() >= 0.50)
+
+    return hits, total
 
 
 def main():
@@ -24,12 +46,29 @@ def main():
 
     torch.manual_seed(42)
     device = torch.device("cuda")
-
+    
     records = build_detection_records(args.voc_root, "train")
+    has_bicycle = [2 in record["labels"] for record in records]
+    n_bicycle = sum(has_bicycle)
+    n_other = len(records) - n_bicycle
+
+    if not n_bicycle or not n_other:
+        raise ValueError("Expected training images both with and without bicycles.")
+
+    sample_weights = [
+        0.25 / n_bicycle if contains_bicycle else 0.75 / n_other
+        for contains_bicycle in has_bicycle
+    ]
+    sampler = WeightedRandomSampler(
+        sample_weights,
+        num_samples=len(records),
+        replacement=True,
+        generator=torch.Generator().manual_seed(42),
+    )
     loader = DataLoader(
         VOCDetectionDataset(records),
         batch_size=args.batch_size,
-        shuffle=True,
+        sampler=sampler,
         num_workers=args.workers,
         collate_fn=collate_detection,
     )
@@ -42,6 +81,18 @@ def main():
     )
 
     print(f"GPU {torch.cuda.get_device_name(0)} | training images {len(records)}")
+    
+    val_records = [
+        record for record in build_detection_records(args.voc_root, "val")
+        if record["labels"].count(2) == 1
+    ]
+    val_loader = DataLoader(
+        VOCDetectionDataset(val_records),
+        batch_size=args.batch_size,
+        num_workers=args.workers,
+        collate_fn=collate_detection,
+    )
+    best_hits = -1
 
     for epoch in range(1, args.epochs + 1):
         model.train()
@@ -72,7 +123,30 @@ def main():
             images_seen += len(images)
 
         print(f"Epoch {epoch:02d} | mean train loss {loss_sum / images_seen:.4f}")
+        
+        hits, total = top_bicycle_recall(model, val_loader, device)
+        print(f"Epoch {epoch:02d} | top bicycle recall @0.50 IoU: {hits}/{total}")
 
+        checkpoint = {
+            "epoch": epoch,
+            "model_state_dict": model.state_dict(),
+            "optimizer_state_dict": optimizer.state_dict(),
+            "val_bicycle_hits": hits,
+            "val_bicycle_total": total,
+        }
+        args.run_dir.mkdir(parents=True, exist_ok=True)
+
+        temporary = args.run_dir / "last.pt.tmp"
+        torch.save(checkpoint, temporary)
+        temporary.replace(args.run_dir / "last.pt")
+
+        if hits > best_hits:
+            best_hits = hits
+            temporary = args.run_dir / "best.pt.tmp"
+            torch.save(checkpoint, temporary)
+            temporary.replace(args.run_dir / "best.pt")
+            print(f"Saved best.pt at epoch {epoch}")
+            
         args.run_dir.mkdir(parents=True, exist_ok=True)
         temporary = args.run_dir / "last.pt.tmp"
         torch.save({
