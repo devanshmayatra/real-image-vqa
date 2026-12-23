@@ -26,6 +26,7 @@ common_args=(
     --batch-size 8
     --workers 2
     --disable-cudnn
+    "$@"
 )
 
 srun python -u -m scripts.train_voc_vlm "${common_args[@]}" --smoke

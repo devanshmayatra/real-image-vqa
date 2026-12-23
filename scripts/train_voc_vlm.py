@@ -1,4 +1,5 @@
 import argparse
+from math import isfinite
 from pathlib import Path
 
 import torch
@@ -61,11 +62,16 @@ def main():
     parser.add_argument("--workers", type=int, default=2)
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--disable-cudnn", action="store_true")
+    parser.add_argument("--nonzero-weight", type=float, default=1.0)
     args = parser.parse_args()
+
+    if not isfinite(args.nonzero_weight) or args.nonzero_weight <= 0:
+        parser.error("--nonzero-weight must be finite and positive")
 
     if args.disable_cudnn:
         torch.backends.cudnn.enabled = False
 
+    print(f"Nonzero reply weight: {args.nonzero_weight:g}")
     print(f"cuDNN enabled: {torch.backends.cudnn.enabled}")
 
     torch.manual_seed(42)
@@ -85,17 +91,19 @@ def main():
     optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4)
     total = sum(p.numel() for p in model.parameters())
     trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+
     print(f"Device: {device} | train: {len(train)} | eval: {len(val)}")
     print(f"Parameters: {total:,} total | {trainable:,} trainable")
 
     if not args.smoke:
         args.run_dir.mkdir(parents=True, exist_ok=True)
+
     best_score = (-1, -1)
 
     for epoch in range(1, args.epochs + 1):
         model.train()
-        token_loss_sum = 0.0
-        token_count = 0
+        weighted_loss_sum = 0.0
+        weight_sum = 0.0
 
         for batch in loader:
             images = batch["images"].to(device)
@@ -104,9 +112,26 @@ def main():
 
             optimizer.zero_grad(set_to_none=True)
             logits = model(images, input_ids)
-            loss = F.cross_entropy(
-                logits.flatten(0, 1), targets.flatten(), ignore_index=-100
+
+            supervised = targets.ne(-100)
+            first_reply_position = batch["prompt_lengths"].to(device) - 1
+            first_reply_byte = targets.gather(1, first_reply_position[:, None])
+
+            # Counts use decimal strings without leading zeros.
+            reply_weights = torch.ones_like(first_reply_byte, dtype=logits.dtype)
+            reply_weights.masked_fill_(first_reply_byte.ne(ord("0")), args.nonzero_weight)
+            token_weights = supervised * reply_weights
+
+            token_losses = F.cross_entropy(
+                logits.transpose(1, 2),
+                targets,
+                ignore_index=-100,
+                reduction="none",
             )
+            batch_loss_sum = (token_losses * token_weights).sum()
+            batch_weight = token_weights.sum()
+            loss = batch_loss_sum / batch_weight
+
             if not torch.isfinite(loss).item():
                 raise RuntimeError(f"Non-finite loss at epoch {epoch}")
 
@@ -117,11 +142,10 @@ def main():
                 print(f"One training update passed | loss {loss.item():.4f}")
                 return
 
-            supervised = targets.ne(-100).sum().item()
-            token_loss_sum += loss.item() * supervised
-            token_count += supervised
+            weighted_loss_sum += batch_loss_sum.detach().item()
+            weight_sum += batch_weight.item()
 
-        print(f"Epoch {epoch:02d} | train loss {token_loss_sum / token_count:.4f}")
+        print(f"Epoch {epoch:02d} | train loss {weighted_loss_sum / weight_sum:.4f}")
 
         if epoch % args.eval_every != 0 and epoch != args.epochs:
             continue
@@ -138,6 +162,7 @@ def main():
             "model_state_dict": model.state_dict(),
             "optimizer_state_dict": optimizer.state_dict(),
             "metrics": metrics,
+            "nonzero_weight": args.nonzero_weight,
         }
         save_checkpoint(args.run_dir / "last.pt", checkpoint)
 
