@@ -1,0 +1,146 @@
+import argparse
+from pathlib import Path
+
+import torch
+from torch.nn import functional as F
+from torch.utils.data import DataLoader
+
+from scripts.voc_text_model import VOCTextVLM, generate_voc_reply
+from scripts.voc_vlm_data import VOC_EOS_ID, collate_voc_text, load_voc_text_splits
+
+
+@torch.inference_mode()
+def evaluate(model, dataset, device):
+    model.eval()
+    count_hits = exact_hits = unequal_hits = unequal_total = 0
+
+    for index in range(0, len(dataset), 2):
+        left, right = dataset[index], dataset[index + 1]
+        image_tokens = model.encode_image(left["image"].unsqueeze(0).to(device))
+        pair_correct = []
+
+        for example in (left, right):
+            expected = list(example["answer"].encode("utf-8"))
+            reply = generate_voc_reply(model, image_tokens, example["question"])
+            end = reply.index(VOC_EOS_ID) if VOC_EOS_ID in reply else len(reply)
+            correct = reply[:end] == expected
+
+            count_hits += int(correct)
+            exact_hits += int(reply == expected + [VOC_EOS_ID])
+            pair_correct.append(correct)
+
+        if left["answer"] != right["answer"]:
+            unequal_total += 1
+            unequal_hits += int(all(pair_correct))
+
+    return {
+        "count_hits": count_hits,
+        "exact_hits": exact_hits,
+        "questions": len(dataset),
+        "unequal_hits": unequal_hits,
+        "unequal_pairs": unequal_total,
+    }
+
+
+def save_checkpoint(path, checkpoint):
+    temporary = path.with_suffix(".pt.tmp")
+    torch.save(checkpoint, temporary)
+    temporary.replace(path)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--voc-root", type=Path, required=True)
+    parser.add_argument(
+        "--manifest", type=Path, default=Path("splits/voc2007_spatial_qa_v1.json")
+    )
+    parser.add_argument("--run-dir", type=Path, default=Path("runs/direct-voc-vlm"))
+    parser.add_argument("--epochs", type=int, default=40)
+    parser.add_argument("--eval-every", type=int, default=5)
+    parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument("--workers", type=int, default=2)
+    parser.add_argument("--smoke", action="store_true")
+    args = parser.parse_args()
+
+    torch.manual_seed(42)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    train, val = load_voc_text_splits(args.voc_root, args.manifest)
+    loader = DataLoader(
+        train,
+        batch_size=args.batch_size,
+        shuffle=True,
+        num_workers=args.workers,
+        collate_fn=collate_voc_text,
+        generator=torch.Generator().manual_seed(42),
+    )
+
+    model = VOCTextVLM().to(device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4)
+    total = sum(p.numel() for p in model.parameters())
+    trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    print(f"Device: {device} | train: {len(train)} | eval: {len(val)}")
+    print(f"Parameters: {total:,} total | {trainable:,} trainable")
+
+    if not args.smoke:
+        args.run_dir.mkdir(parents=True, exist_ok=True)
+    best_score = (-1, -1)
+
+    for epoch in range(1, args.epochs + 1):
+        model.train()
+        token_loss_sum = 0.0
+        token_count = 0
+
+        for batch in loader:
+            images = batch["images"].to(device)
+            input_ids = batch["input_ids"].to(device)
+            targets = batch["targets"].to(device)
+
+            optimizer.zero_grad(set_to_none=True)
+            logits = model(images, input_ids)
+            loss = F.cross_entropy(
+                logits.flatten(0, 1), targets.flatten(), ignore_index=-100
+            )
+            if not torch.isfinite(loss).item():
+                raise RuntimeError(f"Non-finite loss at epoch {epoch}")
+
+            loss.backward()
+            optimizer.step()
+
+            if args.smoke:
+                print(f"One training update passed | loss {loss.item():.4f}")
+                return
+
+            supervised = targets.ne(-100).sum().item()
+            token_loss_sum += loss.item() * supervised
+            token_count += supervised
+
+        print(f"Epoch {epoch:02d} | train loss {token_loss_sum / token_count:.4f}")
+
+        if epoch % args.eval_every != 0 and epoch != args.epochs:
+            continue
+
+        metrics = evaluate(model, val, device)
+        print(
+            f"Eval | counts {metrics['count_hits']}/{metrics['questions']}"
+            f" | count + EOS {metrics['exact_hits']}/{metrics['questions']}"
+            f" | unequal pairs {metrics['unequal_hits']}/{metrics['unequal_pairs']}"
+        )
+
+        checkpoint = {
+            "epoch": epoch,
+            "model_state_dict": model.state_dict(),
+            "optimizer_state_dict": optimizer.state_dict(),
+            "metrics": metrics,
+        }
+        save_checkpoint(args.run_dir / "last.pt", checkpoint)
+
+        score = (metrics["unequal_hits"], metrics["count_hits"])
+        if score > best_score:
+            best_score = score
+            save_checkpoint(args.run_dir / "best.pt", checkpoint)
+            print(f"Saved best.pt at epoch {epoch}")
+
+
+if __name__ == "__main__":
+    main()
