@@ -1,3 +1,18 @@
+#!/bin/bash
+#SBATCH --job-name=direct-voc-vlm
+#SBATCH --account=data602-class
+#SBATCH --partition=gpu-a100
+#SBATCH --gres=gpu:a100:1
+#SBATCH --cpus-per-task=4
+#SBATCH --mem=16G
+#SBATCH --time=01:00:00
+#SBATCH --output=slurm-%j.out
+
+set -euo pipefail
+
+module load pytorch/2.0.1
+cd "$SLURM_SUBMIT_DIR"
+
 voc_root="${1:?Pass the VOC2007 directory as the first argument}"
 shift
 
