@@ -60,7 +60,13 @@ def main():
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--workers", type=int, default=2)
     parser.add_argument("--smoke", action="store_true")
+    parser.add_argument("--disable-cudnn", action="store_true")
     args = parser.parse_args()
+
+    if args.disable_cudnn:
+        torch.backends.cudnn.enabled = False
+
+    print(f"cuDNN enabled: {torch.backends.cudnn.enabled}")
 
     torch.manual_seed(42)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")

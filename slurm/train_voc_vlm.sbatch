@@ -20,11 +20,17 @@ run_dir="runs/direct-voc-vlm-${SLURM_JOB_ID}"
 test -d "$voc_root/JPEGImages"
 test -f "$manifest"
 
-srun python -u -m scripts.train_voc_vlm \
-    --voc-root "$voc_root" \
-    --manifest "$manifest" \
+common_args=(
+    --voc-root "$voc_root"
+    --manifest "$manifest"
+    --batch-size 8
+    --workers 2
+    --disable-cudnn
+)
+
+srun python -u -m scripts.train_voc_vlm "${common_args[@]}" --smoke
+
+srun python -u -m scripts.train_voc_vlm "${common_args[@]}" \
     --run-dir "$run_dir" \
     --epochs 40 \
-    --eval-every 5 \
-    --batch-size 8 \
-    --workers 2
+    --eval-every 5
