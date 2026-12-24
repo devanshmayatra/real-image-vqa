@@ -15,6 +15,7 @@ from scripts.coco.coco_caption_data import (
     collate_coco_captions,
 )
 from scripts.coco.model import CocoCaptionVLM, generate_caption
+from scripts.coco.transfer_vision import load_pretrained_vision
 
 
 def token_loss_sum(logits, targets):
@@ -52,8 +53,6 @@ def evaluate(model, loader, tokenizer, image_ids, references, device):
     matched_features = torch.cat(features, dim=0)
     assert len(matched_features) == len(image_ids) > 1
 
-    # One reference per distinct photo. The rotation assigns every caption
-    # a different photo while keeping the caption and token targets fixed.
     shuffled_features = matched_features.roll(1, dims=0)
     matched_total = shuffled_total = 0.0
     target_tokens = start = 0
@@ -132,6 +131,7 @@ def main():
     parser.add_argument("--max-text-length", type=int, default=128)
     parser.add_argument("--disable-cudnn", action="store_true")
     parser.add_argument("--smoke", action="store_true")
+    parser.add_argument("--vision-checkpoint", type=Path)
     args = parser.parse_args()
 
     if args.disable_cudnn:
@@ -173,6 +173,9 @@ def main():
         vocab_size=tokenizer.vocab_size,
         max_text_length=args.max_text_length,
     ).to(device)
+    if args.vision_checkpoint is not None:
+        vision_epoch = load_pretrained_vision(model, args.vision_checkpoint)
+        print(f"Loaded pretrained vision encoder from object epoch {vision_epoch}")
     optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4)
 
     total = sum(p.numel() for p in model.parameters())
