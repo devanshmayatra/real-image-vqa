@@ -7,16 +7,15 @@ from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import Dataset
 from torchvision.transforms.functional import to_tensor
 
-
 VOC_EOS_ID = 256
 VOC_PAD_ID = 257
 
-
 class VOCSpatialTextDataset(Dataset):
-    def __init__(self, voc_root, records, image_size=224):
+    def __init__(self, voc_root, records, image_size=224, mirror=False):
         self.image_root = Path(voc_root) / "JPEGImages"
         self.records = records
         self.image_size = image_size
+        self.mirror = mirror
 
     def __len__(self):
         return 2 * len(self.records)
@@ -35,10 +34,17 @@ class VOCSpatialTextDataset(Dataset):
                 color=(0, 0, 0),
             )
 
+        image_tensor = to_tensor(image)
+        answer_side = side
+
+        if self.mirror:
+            image_tensor = image_tensor.flip(-1)
+            answer_side = ("right", "left")[side_index]
+
         return {
-            "image": to_tensor(image),
+            "image": image_tensor,
             "question": f"How many people are to the {side} of the bicycle?\n",
-            "answer": str(record[f"{side}_count"]),
+            "answer": str(record[f"{answer_side}_count"]),
             "image_id": image_id,
         }
 

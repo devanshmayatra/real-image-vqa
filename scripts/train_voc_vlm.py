@@ -4,14 +4,20 @@ from pathlib import Path
 
 import torch
 from torch.nn import functional as F
-from torch.utils.data import DataLoader
+from torch.utils.data import ConcatDataset, DataLoader, RandomSampler
+
+from scripts.voc_vlm_data import (
+    VOC_EOS_ID,
+    VOCSpatialTextDataset,
+    collate_voc_text,
+    load_voc_text_splits,
+)
 
 from scripts.voc_text_model import VOCTextVLM, generate_voc_reply
-from scripts.voc_vlm_data import VOC_EOS_ID, collate_voc_text, load_voc_text_splits
 
 
 @torch.inference_mode()
-def evaluate(model, dataset, device):
+def evaluate(model, dataset, device, unequal_results=None):
     model.eval()
     count_hits = exact_hits = unequal_hits = unequal_total = 0
 
@@ -31,8 +37,11 @@ def evaluate(model, dataset, device):
             pair_correct.append(correct)
 
         if left["answer"] != right["answer"]:
+            pair_ok = all(pair_correct)
             unequal_total += 1
-            unequal_hits += int(all(pair_correct))
+            unequal_hits += int(pair_ok)
+            if unequal_results is not None:
+                unequal_results.append(pair_ok)
 
     return {
         "count_hits": count_hits,
@@ -63,6 +72,7 @@ def main():
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--disable-cudnn", action="store_true")
     parser.add_argument("--nonzero-weight", type=float, default=1.0)
+    parser.add_argument("--mirror-train", action="store_true")
     args = parser.parse_args()
 
     if not isfinite(args.nonzero_weight) or args.nonzero_weight <= 0:
@@ -78,10 +88,27 @@ def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     train, val = load_voc_text_splits(args.voc_root, args.manifest)
+    train_data = train
+    mirror_val = None
+    sampler = None
+
+    if args.mirror_train:
+        mirror_train = VOCSpatialTextDataset(args.voc_root, train.records, mirror=True)
+        mirror_val = VOCSpatialTextDataset(args.voc_root, val.records, mirror=True)
+        train_data = ConcatDataset([train, mirror_train])
+        sampler = RandomSampler(
+            train_data,
+            replacement=False,
+            num_samples=len(train),
+            generator=torch.Generator().manual_seed(42),
+        )
+        print(f"Mirror training: {len(train_data)} available questions, {len(sampler)} per epoch")
+
     loader = DataLoader(
-        train,
+        train_data,
         batch_size=args.batch_size,
-        shuffle=True,
+        shuffle=sampler is None,
+        sampler=sampler,
         num_workers=args.workers,
         collate_fn=collate_voc_text,
         generator=torch.Generator().manual_seed(42),
@@ -150,7 +177,25 @@ def main():
         if epoch % args.eval_every != 0 and epoch != args.epochs:
             continue
 
-        metrics = evaluate(model, val, device)
+        original_results = []
+        metrics = evaluate(model, val, device, unequal_results=original_results)
+
+        if mirror_val is not None:
+            mirror_results = []
+            mirror_metrics = evaluate(
+                model, mirror_val, device, unequal_results=mirror_results
+            )
+            assert len(original_results) == len(mirror_results)
+
+            metrics["mirror_unequal_hits"] = mirror_metrics["unequal_hits"]
+            metrics["both_views_hits"] = sum(
+                original_ok and mirror_ok
+                for original_ok, mirror_ok in zip(original_results, mirror_results)
+            )
+            print(
+                f"Mirrored unequal pairs: {metrics['mirror_unequal_hits']}/{len(mirror_results)}"
+                f" | Both views correct: {metrics['both_views_hits']}/{len(original_results)}"
+            )
         print(
             f"Eval | counts {metrics['count_hits']}/{metrics['questions']}"
             f" | count + EOS {metrics['exact_hits']}/{metrics['questions']}"
@@ -167,6 +212,8 @@ def main():
         save_checkpoint(args.run_dir / "last.pt", checkpoint)
 
         score = (metrics["unequal_hits"], metrics["count_hits"])
+        if mirror_val is not None:
+            score = (metrics["both_views_hits"], *score)
         if score > best_score:
             best_score = score
             save_checkpoint(args.run_dir / "best.pt", checkpoint)
