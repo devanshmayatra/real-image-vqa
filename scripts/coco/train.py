@@ -132,6 +132,7 @@ def main():
     parser.add_argument("--disable-cudnn", action="store_true")
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--vision-checkpoint", type=Path)
+    parser.add_argument("--freeze-vision", action="store_true")
     args = parser.parse_args()
 
     if args.disable_cudnn:
@@ -176,7 +177,15 @@ def main():
     if args.vision_checkpoint is not None:
         vision_epoch = load_pretrained_vision(model, args.vision_checkpoint)
         print(f"Loaded pretrained vision encoder from object epoch {vision_epoch}")
-    optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4)
+    if args.freeze_vision:
+        model.patch_embed.requires_grad_(False)
+        model.image_positions.requires_grad_(False)
+        model.image_encoder.requires_grad_(False)
+
+    optimizer = torch.optim.AdamW(
+        (parameter for parameter in model.parameters() if parameter.requires_grad),
+        lr=3e-4,
+    )
 
     total = sum(p.numel() for p in model.parameters())
     trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
@@ -192,6 +201,8 @@ def main():
 
     for epoch in range(1, args.epochs + 1):
         model.train()
+        if args.freeze_vision:
+            model.image_encoder.eval()
         epoch_loss_sum = 0.0
         epoch_tokens = 0
 
