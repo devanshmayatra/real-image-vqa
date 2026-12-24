@@ -1,4 +1,5 @@
 import argparse
+import json
 from math import isfinite
 from pathlib import Path
 
@@ -6,6 +7,12 @@ import torch
 from torch.nn import functional as F
 from torch.utils.data import ConcatDataset, DataLoader, RandomSampler
 
+from scripts.voc_text_model import (
+    LocalizedVOCTextVLM,
+    VOCTextVLM,
+    balanced_center_loss,
+    generate_voc_reply,
+)
 from scripts.voc_vlm_data import (
     VOC_EOS_ID,
     VOCSpatialTextDataset,
@@ -13,19 +20,32 @@ from scripts.voc_vlm_data import (
     load_voc_text_splits,
 )
 
-from scripts.voc_text_model import VOCTextVLM, generate_voc_reply
-
 
 @torch.inference_mode()
 def evaluate(model, dataset, device, unequal_results=None):
     model.eval()
     count_hits = exact_hits = unequal_hits = unequal_total = 0
+    center_hits = [0, 0]
+    center_total = [0, 0]
 
     for index in range(0, len(dataset), 2):
         left, right = dataset[index], dataset[index + 1]
         image_tokens = model.encode_image(left["image"].unsqueeze(0).to(device))
-        pair_correct = []
 
+        if "center_targets" in left:
+            scores = model.center_head(image_tokens)[0].transpose(0, 1)
+            expected_cells = left["center_targets"].flatten(1).to(device).bool()
+
+            for channel in range(2):
+                k = int(expected_cells[channel].sum().item())
+                if k:
+                    top_cells = scores[channel].topk(k).indices
+                    center_hits[channel] += int(
+                        expected_cells[channel, top_cells].sum().item()
+                    )
+                    center_total[channel] += k
+
+        pair_correct = []
         for example in (left, right):
             expected = list(example["answer"].encode("utf-8"))
             reply = generate_voc_reply(model, image_tokens, example["question"])
@@ -49,6 +69,8 @@ def evaluate(model, dataset, device, unequal_results=None):
         "questions": len(dataset),
         "unequal_hits": unequal_hits,
         "unequal_pairs": unequal_total,
+        "center_hits": center_hits,
+        "center_total": center_total,
     }
 
 
@@ -62,8 +84,11 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--voc-root", type=Path, required=True)
     parser.add_argument(
-        "--manifest", type=Path, default=Path("splits/voc2007_spatial_qa_v1.json")
+        "--manifest",
+        type=Path,
+        default=Path("splits/voc2007_spatial_qa_v1.json"),
     )
+    parser.add_argument("--center-manifest", type=Path)
     parser.add_argument("--run-dir", type=Path, default=Path("runs/direct-voc-vlm"))
     parser.add_argument("--epochs", type=int, default=40)
     parser.add_argument("--eval-every", type=int, default=5)
@@ -87,14 +112,30 @@ def main():
     torch.manual_seed(42)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    train, val = load_voc_text_splits(args.voc_root, args.manifest)
+    center_records = None
+    if args.center_manifest is not None:
+        center_records = json.loads(args.center_manifest.read_text(encoding="utf-8"))
+
+    train, val = load_voc_text_splits(
+        args.voc_root, args.manifest, center_records=center_records
+    )
     train_data = train
     mirror_val = None
     sampler = None
 
     if args.mirror_train:
-        mirror_train = VOCSpatialTextDataset(args.voc_root, train.records, mirror=True)
-        mirror_val = VOCSpatialTextDataset(args.voc_root, val.records, mirror=True)
+        mirror_train = VOCSpatialTextDataset(
+            args.voc_root,
+            train.records,
+            mirror=True,
+            center_records=center_records,
+        )
+        mirror_val = VOCSpatialTextDataset(
+            args.voc_root,
+            val.records,
+            mirror=True,
+            center_records=center_records,
+        )
         train_data = ConcatDataset([train, mirror_train])
         sampler = RandomSampler(
             train_data,
@@ -102,7 +143,10 @@ def main():
             num_samples=len(train),
             generator=torch.Generator().manual_seed(42),
         )
-        print(f"Mirror training: {len(train_data)} available questions, {len(sampler)} per epoch")
+        print(
+            f"Mirror training: {len(train_data)} available questions, "
+            f"{len(sampler)} per epoch"
+        )
 
     loader = DataLoader(
         train_data,
@@ -114,11 +158,12 @@ def main():
         generator=torch.Generator().manual_seed(42),
     )
 
-    model = VOCTextVLM().to(device)
+    model_class = LocalizedVOCTextVLM if center_records is not None else VOCTextVLM
+    model = model_class().to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4)
+
     total = sum(p.numel() for p in model.parameters())
     trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
-
     print(f"Device: {device} | train: {len(train)} | eval: {len(val)}")
     print(f"Parameters: {total:,} total | {trainable:,} trainable")
 
@@ -138,15 +183,22 @@ def main():
             targets = batch["targets"].to(device)
 
             optimizer.zero_grad(set_to_none=True)
-            logits = model(images, input_ids)
+            if center_records is not None:
+                logits, center_logits = model.forward_with_localization(
+                    images, input_ids
+                )
+            else:
+                logits = model(images, input_ids)
 
             supervised = targets.ne(-100)
             first_reply_position = batch["prompt_lengths"].to(device) - 1
             first_reply_byte = targets.gather(1, first_reply_position[:, None])
 
-            # Counts use decimal strings without leading zeros.
+            # Counts are decimal strings without leading zeros.
             reply_weights = torch.ones_like(first_reply_byte, dtype=logits.dtype)
-            reply_weights.masked_fill_(first_reply_byte.ne(ord("0")), args.nonzero_weight)
+            reply_weights.masked_fill_(
+                first_reply_byte.ne(ord("0")), args.nonzero_weight
+            )
             token_weights = supervised * reply_weights
 
             token_losses = F.cross_entropy(
@@ -159,6 +211,11 @@ def main():
             batch_weight = token_weights.sum()
             loss = batch_loss_sum / batch_weight
 
+            if center_records is not None:
+                center_targets = batch["center_targets"].to(device)
+                location_loss = balanced_center_loss(center_logits, center_targets)
+                loss = loss + 0.5 * location_loss
+
             if not torch.isfinite(loss).item():
                 raise RuntimeError(f"Non-finite loss at epoch {epoch}")
 
@@ -166,19 +223,29 @@ def main():
             optimizer.step()
 
             if args.smoke:
+                if center_records is not None:
+                    print(f"Center loss: {location_loss.item():.4f}")
                 print(f"One training update passed | loss {loss.item():.4f}")
                 return
 
             weighted_loss_sum += batch_loss_sum.detach().item()
             weight_sum += batch_weight.item()
 
-        print(f"Epoch {epoch:02d} | train loss {weighted_loss_sum / weight_sum:.4f}")
+        print(f"Epoch {epoch:02d} | train answer loss {weighted_loss_sum / weight_sum:.4f}")
 
         if epoch % args.eval_every != 0 and epoch != args.epochs:
             continue
 
         original_results = []
         metrics = evaluate(model, val, device, unequal_results=original_results)
+
+        if center_records is not None:
+            people_hits, bicycle_hits = metrics["center_hits"]
+            people_total, bicycle_total = metrics["center_total"]
+            print(
+                f"Center cells | people {people_hits}/{people_total}"
+                f" | bicycle {bicycle_hits}/{bicycle_total}"
+            )
 
         if mirror_val is not None:
             mirror_results = []
@@ -196,6 +263,7 @@ def main():
                 f"Mirrored unequal pairs: {metrics['mirror_unequal_hits']}/{len(mirror_results)}"
                 f" | Both views correct: {metrics['both_views_hits']}/{len(original_results)}"
             )
+
         print(
             f"Eval | counts {metrics['count_hits']}/{metrics['questions']}"
             f" | count + EOS {metrics['exact_hits']}/{metrics['questions']}"
@@ -214,6 +282,7 @@ def main():
         score = (metrics["unequal_hits"], metrics["count_hits"])
         if mirror_val is not None:
             score = (metrics["both_views_hits"], *score)
+
         if score > best_score:
             best_score = score
             save_checkpoint(args.run_dir / "best.pt", checkpoint)

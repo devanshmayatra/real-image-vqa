@@ -74,3 +74,33 @@ def generate_voc_reply(model, image_tokens, question, max_new_tokens=6):
         history = torch.cat((history, token), dim=1)
 
     return reply
+
+class LocalizedVOCTextVLM(VOCTextVLM):
+    def __init__(self, width=128, max_text_length=64):
+        super().__init__(width=width, max_text_length=max_text_length)
+        self.center_head = nn.Linear(width, 2)
+
+    def forward_with_localization(self, images, input_ids):
+        image_tokens = self.encode_image(images)
+        answer_logits = self.decode(input_ids, image_tokens)
+        center_logits = self.center_head(image_tokens).transpose(1, 2)
+        center_logits = center_logits.reshape(images.size(0), 2, 14, 14)
+        return answer_logits, center_logits
+
+
+def balanced_center_loss(logits, center_targets):
+    cell_losses = F.binary_cross_entropy_with_logits(
+        logits, center_targets, reduction="none"
+    )
+    positive = center_targets.bool()
+    negative = ~positive
+
+    n_positive = positive.sum(dim=(-2, -1))
+    n_negative = negative.sum(dim=(-2, -1))
+    positive_mean = (cell_losses * positive).sum(dim=(-2, -1))
+    positive_mean = positive_mean / n_positive.clamp_min(1)
+    negative_mean = (cell_losses * negative).sum(dim=(-2, -1))
+    negative_mean = negative_mean / n_negative.clamp_min(1)
+
+    groups_present = (n_positive > 0).int() + (n_negative > 0).int()
+    return ((positive_mean + negative_mean) / groups_present).mean()
