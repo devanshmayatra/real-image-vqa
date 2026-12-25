@@ -25,6 +25,7 @@ def parameter_groups(
         seen.add(id(parameter))
 
         clean_name = name.removeprefix("module.")
+        clean_name = clean_name.removeprefix("vlm.")
 
         component = clean_name.split(".")[0]
 
