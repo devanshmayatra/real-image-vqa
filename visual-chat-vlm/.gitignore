@@ -37,3 +37,30 @@ slurm-*.err
 # Experiment tracking
 wandb/
 tensorboard/
+# HPC runtime artifacts
+logs/
+staging/
+reports/
+runs/
+artifacts/
+data/
+checkpoints/
+exports/
+
+# Model weights
+*.pt
+*.pth
+*.safetensors
+*.ckpt
+
+# Dataset files
+*.parquet
+*.bin
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Slurm logs
+slurm-*.out
+slurm-*.err

@@ -5,11 +5,6 @@ from datasets.vqa import (
     VQACollator,
 )
 
-from datasets.sft import (
-    SFTDataset,
-    SFTCollator,
-)
-
 from datasets.sampler import (
     ResumableDistributedSampler,
 )
@@ -56,6 +51,8 @@ def build_instruction_loaders(
         "text_sft",
         "reasoning",
     }:
+        from datasets.sft import SFTDataset, SFTCollator
+
         modality = (
             "text"
             if task == "text_sft"
