@@ -90,6 +90,19 @@ def build_vision_loaders(
     val_ids = load_image_ids(
         val_ids_path
     )
+    
+    validation_source = (
+        "train2017"
+        if val_ids is not None
+        else "val2017"
+    )
+
+    training_exclusions = set(
+        excluded_ids or []
+    )
+
+    if val_ids is not None:
+        training_exclusions.update(val_ids)
 
     train_dataset = COCOVisionDataset(
         image_dir=coco_root / "train2017",
@@ -102,22 +115,27 @@ def build_vision_loaders(
 
         config=config,
         training=True,
-        excluded_ids=excluded_ids,
+        excluded_ids=training_exclusions,
         included_ids=train_ids,
     )
 
     val_dataset = COCOVisionDataset(
-        image_dir=coco_root / "val2017",
+        image_dir=(
+            coco_root / validation_source
+        ),
 
         annotation_file=(
             coco_root
             / "annotations"
-            / "instances_val2017.json"
+            / f"instances_{validation_source}.json"
         ),
 
         config=config,
+
         training=False,
+
         excluded_ids=excluded_ids,
+
         included_ids=val_ids,
     )
 
