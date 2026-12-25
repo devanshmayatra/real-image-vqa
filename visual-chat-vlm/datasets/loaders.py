@@ -1,7 +1,9 @@
 import torch.distributed as dist
 
 from torch.utils.data import DataLoader
-from torch.utils.data import DistributedSampler
+from datasets.sampler import (
+    ResumableDistributedSampler,
+)
 
 from datasets.language import LanguageDataset
 
@@ -30,13 +32,12 @@ def build_language_loader(
     sampler = None
 
     if distributed:
-        sampler = DistributedSampler(
-            dataset,
-            num_replicas=dist.get_world_size(),
+        sampler = ResumableDistributedSampler(
+            dataset=dataset,
             rank=dist.get_rank(),
+            world_size=dist.get_world_size(),
             shuffle=training,
             seed=seed,
-            drop_last=True,
         )
 
     options = {
