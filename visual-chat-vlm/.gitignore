@@ -1,0 +1,39 @@
+# Training artifacts
+checkpoints/
+artifacts/
+outputs/
+logs/
+runs/
+
+# Dataset storage
+data/
+cache/
+shards/
+tokenized/
+
+# Model weights
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.bin
+
+# Sharded data
+*.parquet
+*.arrow
+*.npy
+*.npz
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+.env
+
+# Slurm
+slurm-*.out
+slurm-*.err
+
+# Experiment tracking
+wandb/
+tensorboard/
